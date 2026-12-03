@@ -153,6 +153,7 @@ class Backtest:
         total_gross_pnl = 0.0
         data_hash_parts = []
         per_day_pnl: dict = {}
+        day_end_mids: dict = {}
         final_position_at_end = 0.0
 
         for date in dates:
@@ -182,10 +183,21 @@ class Backtest:
             total_gross_pnl += result.trading_pnl
             final_position_at_end = result.final_position
 
+            day_fees = 0.0
+            if len(result.fills) > 0:
+                bps = result.fills["is_maker"].map(
+                    {True: self.config.maker_fee_bps, False: self.config.taker_fee_bps}
+                ).astype(float)
+                day_fees = float((result.fills["notional"] * bps / 10_000.0).sum())
             per_day_pnl[date] = {
-                "pnl_usd": result.trading_pnl,
+                "pnl_usd": result.trading_pnl,          # gross: realized + end-of-day mark
+                "fees_usd": day_fees,
+                "net_usd": result.trading_pnl - day_fees,
                 "fills": result.total_fills,
+                "final_position": result.final_position,
+                "final_mid": result.final_midprice,
             }
+            day_end_mids[date] = result.final_midprice
 
             if len(result.fills) > 0:
                 result.fills["date"] = date
@@ -211,7 +223,7 @@ class Backtest:
         else:
             self._last_backtest_duration_hours = 0.0
 
-        metrics = self._compute_metrics(equity_df, fills_df)
+        metrics = self._compute_metrics(equity_df, fills_df, day_end_mids)
 
         return BacktestResult(
             strategy_name=self.strategy_name,
@@ -234,7 +246,8 @@ class Backtest:
             per_day_pnl=per_day_pnl,
         )
 
-    def _compute_metrics(self, equity: pd.DataFrame, fills: pd.DataFrame) -> RiskMetrics:
+    def _compute_metrics(self, equity: pd.DataFrame, fills: pd.DataFrame,
+                         day_end_mids: dict | None = None) -> RiskMetrics:
         if len(equity) == 0:
             return RiskMetrics(
                 var_95=0, var_99=0, es_95=0, es_99=0,
@@ -243,43 +256,66 @@ class Backtest:
                 duration_hours=0, resample_freq="n/a", var_basis="empty",
                 sharpe_valid=False,
             )
-        fills_with_pnl = self._attach_fill_pnl(fills)
+        fills_with_pnl = self._attach_fill_pnl(fills, day_end_mids)
         return compute_risk_metrics(
             equity,
             fills=fills_with_pnl if len(fills_with_pnl) > 0 else None,
         )
 
-    def _attach_fill_pnl(self, fills: pd.DataFrame) -> pd.DataFrame:
+    def _attach_fill_pnl(self, fills: pd.DataFrame,
+                         day_end_mids: dict | None = None) -> pd.DataFrame:
+        """Per-fill P&L: realized - fee, plus the end-of-day mark on each day's last fill.
+
+        Mirrors the engine's accounting so that sum(fill_pnl_usd) per day equals
+        the engine's net P&L (gross - fees):
+          * position and average entry reset at the start of every date, because
+            Backtest runs a fresh Engine per date (the old version carried the
+            position across days);
+          * the position still open at the end of a day is marked at that day's
+            final midprice, and the mark is booked on the day's last fill (the
+            old version ignored it, which hid losses from stuck inventory).
+        """
         if len(fills) == 0:
             return fills
-        df = fills.copy().sort_values("recv_ts_ns").reset_index(drop=True)
+        df = fills.copy()
+        if "date" not in df.columns:
+            df["date"] = "all"
+        df = df.sort_values(["date", "recv_ts_ns"], kind="stable").reset_index(drop=True)
         df["fill_pnl_usd"] = 0.0
-        position = 0.0
-        avg_entry = 0.0
         maker_bps = self.config.maker_fee_bps
         taker_bps = self.config.taker_fee_bps
-        for i, row in df.iterrows():
-            signed_qty = row["qty"] if row["side"] == "BUY" else -row["qty"]
-            fee_bps = maker_bps if bool(row["is_maker"]) else taker_bps
-            fee = row["notional"] * fee_bps / 10_000.0
-            realized = 0.0
-            if position != 0 and (position > 0) != (signed_qty > 0):
-                closing_qty = min(abs(signed_qty), abs(position))
-                if position > 0:
-                    realized = (row["price"] - avg_entry) * closing_qty
-                else:
-                    realized = (avg_entry - row["price"]) * closing_qty
-            new_position = position + signed_qty
-            if new_position == 0:
-                avg_entry = 0.0
-            elif position == 0 or (position > 0) == (signed_qty > 0):
-                total_qty = abs(position) + abs(signed_qty)
-                avg_entry = (
-                    (abs(position) * avg_entry + abs(signed_qty) * row["price"])
-                    / total_qty
-                )
-            position = new_position
-            df.at[i, "fill_pnl_usd"] = realized - fee
+        day_end_mids = day_end_mids or {}
+
+        for date, idx in df.groupby("date", sort=False).groups.items():
+            position = 0.0
+            avg_entry = 0.0
+            for i in idx:
+                row = df.loc[i]
+                signed_qty = row["qty"] if row["side"] == "BUY" else -row["qty"]
+                fee_bps = maker_bps if bool(row["is_maker"]) else taker_bps
+                fee = row["notional"] * fee_bps / 10_000.0
+                realized = 0.0
+                if position != 0 and (position > 0) != (signed_qty > 0):
+                    closing_qty = min(abs(signed_qty), abs(position))
+                    if position > 0:
+                        realized = (row["price"] - avg_entry) * closing_qty
+                    else:
+                        realized = (avg_entry - row["price"]) * closing_qty
+                new_position = position + signed_qty
+                if new_position == 0:
+                    avg_entry = 0.0
+                elif position == 0 or (position > 0) == (signed_qty > 0):
+                    total_qty = abs(position) + abs(signed_qty)
+                    avg_entry = (
+                        (abs(position) * avg_entry + abs(signed_qty) * row["price"])
+                        / total_qty
+                    )
+                position = new_position
+                df.at[i, "fill_pnl_usd"] = realized - fee
+
+            mid = float(day_end_mids.get(date, 0.0))
+            if abs(position) > 1e-9 and mid > 0:
+                df.at[idx[-1], "fill_pnl_usd"] += (mid - avg_entry) * position
         return df
 
     def _win_rate(self, fills: pd.DataFrame) -> float:

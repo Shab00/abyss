@@ -59,7 +59,7 @@ def test_market_maker_posts_two_sides_at_flat():
 
 
 def test_market_maker_skew_when_long():
-    strat = get_strategy("market_maker", max_inventory=1.0)
+    strat = get_strategy("market_maker", max_inventory=1.0, quote_reducing_side_at_limit=True)
     ctx_flat = make_ctx(position=0.0)
     strat.generate_orders(ctx_flat)
     # Reset so we can post again
@@ -196,3 +196,55 @@ def test_mean_reversion_timeout():
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+# --- Market maker at the inventory limit (PART 1b follow-up) ---
+
+def _sides(orders):
+    return sorted(o.side.name for o in orders)
+
+
+def test_market_maker_at_max_long_still_quotes_ask():
+    strat = get_strategy("market_maker", max_inventory=1.0, quote_reducing_side_at_limit=True)
+    assert _sides(strat.generate_orders(make_ctx(position=1.0))) == ["SELL"]
+
+
+def test_market_maker_at_max_short_still_quotes_bid():
+    strat = get_strategy("market_maker", max_inventory=1.0, quote_reducing_side_at_limit=True)
+    assert _sides(strat.generate_orders(make_ctx(position=-1.0))) == ["BUY"]
+
+
+def test_market_maker_beyond_limit_quotes_reducing_side_only():
+    """Positions past the limit happen (stale working orders fill later)."""
+    strat = get_strategy("market_maker", max_inventory=1.0, quote_reducing_side_at_limit=True)
+    assert _sides(strat.generate_orders(make_ctx(position=-1.05))) == ["BUY"]
+    strat = get_strategy("market_maker", max_inventory=1.0, quote_reducing_side_at_limit=True)
+    assert _sides(strat.generate_orders(make_ctx(position=1.32))) == ["SELL"]
+
+
+def test_market_maker_reducing_quote_is_skewed_toward_mid():
+    strat = get_strategy("market_maker", max_inventory=1.0, quote_reducing_side_at_limit=True)
+    ask = strat.generate_orders(make_ctx(position=1.0))[0]
+    flat_ask = [o for o in get_strategy("market_maker").generate_orders(make_ctx())
+                if o.side == OrderSide.SELL][0]
+    assert ask.price < flat_ask.price   # long -> ask pulled closer to mid
+
+
+def test_market_maker_phase3_behaviour_is_default():
+    strat = get_strategy("market_maker", max_inventory=1.0)
+    assert strat.generate_orders(make_ctx(position=1.0)) == []
+    assert strat.generate_orders(make_ctx(position=-1.05)) == []
+
+
+def test_market_maker_at_limit_still_updates_last_quote_mid():
+    """Phase 3 recorded the mid even when it posted nothing at the limit;
+    skipping that changes requote timing (and broke reproduction)."""
+    strat = get_strategy("market_maker", max_inventory=1.0)
+    strat.generate_orders(make_ctx(position=1.0, midprice=84000.0))
+    assert strat._last_quote_mid == 84000.0
+
+
+def test_market_maker_unchanged_inside_limit():
+    for flag in (True, False):
+        strat = get_strategy("market_maker", quote_reducing_side_at_limit=flag)
+        assert _sides(strat.generate_orders(make_ctx(position=0.3))) == ["BUY", "SELL"]

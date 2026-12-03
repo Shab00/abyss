@@ -37,7 +37,14 @@ class MarketMaker(Strategy):
             "inventory_skew_bps": 1.0,     # additional skew per unit of inventory
             "quote_size": 0.01,            # BTC per side
             "requote_threshold_bps": 0.5,  # requote if mid moves by this
-            "max_inventory": 1.0,          # stop quoting when |position| exceeds
+            "max_inventory": 1.0,          # no quotes that would push |position| past this
+            # At the limit, keep quoting the side that REDUCES inventory.
+            # Default False = Phase 3 behaviour (stop quoting at the limit).
+            # True was tested on all 6 days and lost far more (-$22.5k vs
+            # -$9.5k): with no order cancels in the engine, extra quotes pile
+            # up as resting orders and multiply fills and fees. Revisit after
+            # the engine supports cancel/replace.
+            "quote_reducing_side_at_limit": False,
         }
 
     def __init__(self, **params):
@@ -94,26 +101,33 @@ class MarketMaker(Strategy):
             return orders
 
         # --- Post orders (one per side, up to max_inventory) ---
-        if abs(ctx.position) < self.max_inventory:
-            # Bid
-            if ctx.position + self.quote_size <= self.max_inventory:
-                orders.append(Order(
-                    side=OrderSide.BUY, price=bid_price,
-                    qty=self.quote_size, order_type=OrderType.LIMIT,
-                    tag="mm_bid",
-                ))
-                self._bid_working = True
-                self._bid_price = bid_price
+        # Each side is only posted if it can't push |position| past
+        # max_inventory. A bid when short (or an ask when long) always
+        # reduces inventory, so it stays allowed at or beyond the limit.
+        at_limit = abs(ctx.position) >= self.max_inventory
+        if at_limit and not self.quote_reducing_side_at_limit:
+            self._last_quote_mid = ctx.midprice   # Phase 3 updated this even at the limit
+            return orders   # Phase 3 behaviour: stop quoting entirely
 
-            # Ask
-            if ctx.position - self.quote_size >= -self.max_inventory:
-                orders.append(Order(
-                    side=OrderSide.SELL, price=ask_price,
-                    qty=self.quote_size, order_type=OrderType.LIMIT,
-                    tag="mm_ask",
-                ))
-                self._ask_working = True
-                self._ask_price = ask_price
+        # Bid
+        if ctx.position + self.quote_size <= self.max_inventory:
+            orders.append(Order(
+                side=OrderSide.BUY, price=bid_price,
+                qty=self.quote_size, order_type=OrderType.LIMIT,
+                tag="mm_bid",
+            ))
+            self._bid_working = True
+            self._bid_price = bid_price
+
+        # Ask
+        if ctx.position - self.quote_size >= -self.max_inventory:
+            orders.append(Order(
+                side=OrderSide.SELL, price=ask_price,
+                qty=self.quote_size, order_type=OrderType.LIMIT,
+                tag="mm_ask",
+            ))
+            self._ask_working = True
+            self._ask_price = ask_price
 
         self._last_quote_mid = ctx.midprice
         return orders

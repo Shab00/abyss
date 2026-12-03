@@ -41,9 +41,9 @@ class StrategyContext:
     volatility_60: float = float("nan")
 
     # --- Recent trade flow ---
-    time_since_last_trade_sec: float = 0.0
-    trade_count_60: float = 0.0        # trades in last 60 snapshots
-    trade_imbalance_60: float = 0.0    # buy minus sell volume last 60
+    time_since_last_trade_sec: float = float("nan")  # NaN until the first trade of the run
+    trade_count_60: float = 0.0        # trades in last 60 snapshots (current incl.)
+    trade_imbalance_60: float = 0.0    # buy minus sell volume, last 60 snapshots
 
     # --- Book helpers ---
     def best_bid(self) -> Optional[float]:

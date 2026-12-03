@@ -15,9 +15,11 @@ Design:
 This is a simplified model, not a realistic market impact simulator.
 Documented as such.
 """
+import math
 from dataclasses import dataclass, field
 from typing import Optional
 
+import numpy as np
 import pandas as pd
 
 from abyss.strategy.base import (
@@ -73,6 +75,45 @@ class RiskLimits:
         return abs(current_position + signed_qty) <= self.max_position
 
 
+DEPTH_LEVELS = 5
+TRADE_WINDOW_SNAPSHOTS = 60   # window for trade_count_60 / trade_imbalance_60
+
+
+_BID_COLS = [(f"depth_l{i}_bid_price", f"depth_l{i}_bid_vol") for i in range(1, DEPTH_LEVELS + 1)]
+_ASK_COLS = [(f"depth_l{i}_ask_price", f"depth_l{i}_ask_vol") for i in range(1, DEPTH_LEVELS + 1)]
+_FLAT_DEPTH_COLS = [c for pair in _BID_COLS + _ASK_COLS for c in pair]
+
+
+def _levels_from_snapshot(snapshot: dict, cols: list) -> list[tuple[float, float]]:
+    """[(price, vol), ...] from flat depth_lN_* keys; skips missing/non-positive levels."""
+    out = []
+    for pc, vc in cols:
+        p = snapshot.get(pc)
+        v = snapshot.get(vc)
+        if p is None or v is None:
+            continue
+        p = float(p)
+        v = float(v)
+        if p > 0 and v > 0 and math.isfinite(p) and math.isfinite(v):
+            out.append((p, v))
+    return out
+
+
+def _trailing_sum(depth_df: pd.DataFrame, col: str) -> Optional[np.ndarray]:
+    """Sum of `col` over the last TRADE_WINDOW_SNAPSHOTS rows, current row included.
+
+    Backward-looking only (no lookahead). Computed per Engine.run, i.e. per
+    day in Backtest, so the window never reaches into the previous day.
+    """
+    if col not in depth_df.columns:
+        return None
+    return (
+        depth_df[col].fillna(0.0)
+        .rolling(TRADE_WINDOW_SNAPSHOTS, min_periods=1).sum()
+        .to_numpy(dtype=float)
+    )
+
+
 @dataclass
 class EngineConfig:
     fill_size_cap: float = 1.0
@@ -93,6 +134,7 @@ class EngineResult:
     total_fills: int
     total_volume: float
     trading_pnl: float
+    final_midprice: float = 0.0   # mid used to mark the open position at the end
 
 
 class Engine:
@@ -116,6 +158,11 @@ class Engine:
         self.equity_records: list[dict] = []
         self._current_snapshot: dict = {}
 
+        self._last_trade_ts_ns: Optional[int] = None
+        self._use_flat_depth = False
+        self._bid_depth: list = []
+        self._ask_depth: list = []
+
         self._trading_halted = False
         self._halt_until_ts_ns = 0
         self._strategy_error_logged = False
@@ -137,7 +184,7 @@ class Engine:
 
         for e in events:
             if e["type"] == "depth":
-                self._current_snapshot = e["snapshot"]
+                self._set_snapshot(e["snapshot"])
                 break
 
         ctx = self._make_context(events[0]["ts"])
@@ -156,10 +203,11 @@ class Engine:
                 last_timer_ts_ns = ts
 
             if event["type"] == "depth":
-                self._current_snapshot = event["snapshot"]
+                self._set_snapshot(event["snapshot"])
                 ctx = self._make_context(ts)
                 self.strategy.on_book_update(ctx)
             elif event["type"] == "trade":
+                self._last_trade_ts_ns = ts
                 ctx = self._make_context(ts)
                 self.strategy.on_trade(ctx, event["trade"])
                 self._process_trade_fills(ts, event["trade"])
@@ -184,10 +232,29 @@ class Engine:
     ) -> list[dict]:
         events = []
 
+        # Derived per-snapshot fields, computed once up front (vectorised)
+        # rather than on every _make_context call. Existing columns win, so
+        # test fixtures that already carry bid_depth lists are unchanged.
+        # Depth lists are NOT precomputed per row (~1 GB/day); they are built
+        # for the current snapshot only, see _set_snapshot.
+        self._use_flat_depth = (
+            "bid_depth" not in depth_df.columns
+            and all(c in depth_df.columns for c in _FLAT_DEPTH_COLS)
+        )
+        derived: dict[str, list] = {}
+        for out_col, src_col in (("trade_count_60", "trade_count"),
+                                 ("trade_imbalance_60", "trade_imbalance")):
+            if out_col not in depth_df.columns:
+                arr = _trailing_sum(depth_df, src_col)
+                if arr is not None:
+                    derived[out_col] = arr.tolist()
+
         # itertuples() is ~5-10x faster than iterrows() on large frames
         depth_cols = list(depth_df.columns)
-        for row in depth_df.itertuples(index=False):
+        for i, row in enumerate(depth_df.itertuples(index=False)):
             snapshot = dict(zip(depth_cols, row))
+            for k, vals in derived.items():
+                snapshot[k] = vals[i]
             events.append({
                 "type": "depth",
                 "ts": int(snapshot["recv_ts_ns"]),
@@ -210,6 +277,16 @@ class Engine:
             events = events[:limit]
         return events
 
+    def _set_snapshot(self, snapshot: dict) -> None:
+        """Make `snapshot` current and build its depth lists once."""
+        self._current_snapshot = snapshot
+        if self._use_flat_depth:
+            self._bid_depth = _levels_from_snapshot(snapshot, _BID_COLS)
+            self._ask_depth = _levels_from_snapshot(snapshot, _ASK_COLS)
+        else:
+            self._bid_depth = snapshot.get("bid_depth", [])
+            self._ask_depth = snapshot.get("ask_depth", [])
+
     def _empty_ctx(self) -> StrategyContext:
         return StrategyContext(
             recv_ts_ns=0, hours_since_start=0.0,
@@ -227,20 +304,27 @@ class Engine:
             spread_bps=float(s.get("spread_bps", 0.0)),
             imbalance_bps=float(s.get("imbalance_bps", 0.0)),
             microprice=float(s.get("microprice", 0.0)),
-            bid_depth=s.get("bid_depth", []),
-            ask_depth=s.get("ask_depth", []),
+            bid_depth=self._bid_depth,
+            ask_depth=self._ask_depth,
             position=self.position,
             cash=self.cash,
             avg_entry_price=self.avg_entry_price,
             unrealized_pnl=self._unrealized_pnl(),
             vpin=float(s.get("vpin", float("nan"))),
+            imbalance_mean_60=float(s.get("imbalance_mean_60", float("nan"))),
             queue_position_bid=float(s.get("queue_position_bid", float("nan"))),
             queue_position_ask=float(s.get("queue_position_ask", float("nan"))),
             volatility_60=float(s.get("volatility_60", float("nan"))),
-            time_since_last_trade_sec=0.0,
-            trade_count_60=float(s.get("trade_count_long_600", 0.0)),
-            trade_imbalance_60=float(s.get("trade_imbalance", 0.0)),
+            time_since_last_trade_sec=self._time_since_last_trade_sec(ts),
+            trade_count_60=float(s.get("trade_count_60", 0.0)),
+            trade_imbalance_60=float(s.get("trade_imbalance_60", 0.0)),
         )
+
+    def _time_since_last_trade_sec(self, ts: int) -> float:
+        """Seconds since the most recent trade at or before ts; NaN before the first trade."""
+        if self._last_trade_ts_ns is None:
+            return float("nan")
+        return max(0.0, (ts - self._last_trade_ts_ns) / 1e9)
 
     def _unrealized_pnl(self) -> float:
         mid = float(self._current_snapshot.get("midprice", 0.0))
@@ -450,4 +534,5 @@ class Engine:
             total_fills=len(self.fills),
             total_volume=total_volume,
             trading_pnl=self.realized_pnl + self._unrealized_pnl(),
+            final_midprice=float(self._current_snapshot.get("midprice", 0.0)),
         )
