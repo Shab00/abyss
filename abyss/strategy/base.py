@@ -36,6 +36,10 @@ class Order:
     qty: float                  # positive BTC
     order_type: OrderType = OrderType.LIMIT
     tag: str = ""               # optional label for telemetry ("mm_bid_1")
+    # Cancel/replace: if True, the engine cancels this strategy's working
+    # orders with the same tag. The cancel reaches the exchange after the
+    # same latency as the new order, so the old order can still fill until then.
+    replace: bool = False
 
     def __post_init__(self):
         if self.qty <= 0:

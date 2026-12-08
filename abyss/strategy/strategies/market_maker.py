@@ -45,6 +45,9 @@ class MarketMaker(Strategy):
             # up as resting orders and multiply fills and fees. Revisit after
             # the engine supports cancel/replace.
             "quote_reducing_side_at_limit": False,
+            # Each requote cancels the previous quote on that side (engine
+            # cancel/replace). False = Phase 3: old quotes stay working forever.
+            "replace_quotes": True,
         }
 
     def __init__(self, **params):
@@ -114,7 +117,7 @@ class MarketMaker(Strategy):
             orders.append(Order(
                 side=OrderSide.BUY, price=bid_price,
                 qty=self.quote_size, order_type=OrderType.LIMIT,
-                tag="mm_bid",
+                tag="mm_bid", replace=self.replace_quotes,
             ))
             self._bid_working = True
             self._bid_price = bid_price
@@ -124,7 +127,7 @@ class MarketMaker(Strategy):
             orders.append(Order(
                 side=OrderSide.SELL, price=ask_price,
                 qty=self.quote_size, order_type=OrderType.LIMIT,
-                tag="mm_ask",
+                tag="mm_ask", replace=self.replace_quotes,
             ))
             self._ask_working = True
             self._ask_price = ask_price

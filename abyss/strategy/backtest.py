@@ -33,6 +33,7 @@ class BacktestConfig:
     max_position: float = 5.0
     max_order_size: float = 0.5
     max_daily_loss: float = 1000.0
+    consume_trade_qty: bool = True   # False = Phase 3 fill model
     verbose: bool = True
 
 
@@ -72,6 +73,7 @@ def _hash_config(config: BacktestConfig, strategy_name: str,
         "slippage_bps": config.aggressive_slippage_bps,
         "max_position": config.max_position,
         "initial_cash": config.initial_cash,
+        "consume_trade_qty": config.consume_trade_qty,
     }
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True).encode()
@@ -170,6 +172,7 @@ class Backtest:
                 maker_fee_bps=self.config.maker_fee_bps,
                 taker_fee_bps=self.config.taker_fee_bps,
                 initial_cash=self.config.initial_cash,
+                consume_trade_qty=self.config.consume_trade_qty,
             )
             risk_limits = RiskLimits(
                 max_position=self.config.max_position,

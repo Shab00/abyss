@@ -16,7 +16,7 @@ This is a simplified model, not a realistic market impact simulator.
 Documented as such.
 """
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as dc_replace
 from typing import Optional
 
 import numpy as np
@@ -40,6 +40,7 @@ class WorkingOrder:
     remaining_qty: float
     is_maker: bool
     fills: list[Fill] = field(default_factory=list)
+    cancel_ts_ns: Optional[int] = None   # cancel takes effect at this ts (None = live)
 
     @property
     def side(self) -> OrderSide:
@@ -63,11 +64,7 @@ class RiskLimits:
 
     def clamp_order(self, order: Order) -> Optional[Order]:
         if order.qty > self.max_order_size:
-            return Order(
-                side=order.side, price=order.price,
-                qty=self.max_order_size,
-                order_type=order.order_type, tag=order.tag,
-            )
+            return dc_replace(order, qty=self.max_order_size)   # keeps tag/replace
         return order
 
     def allows_position(self, current_position: float, order: Order) -> bool:
@@ -122,6 +119,11 @@ class EngineConfig:
     maker_fee_bps: float = 0.0
     taker_fee_bps: float = 2.0
     initial_cash: float = 10000.0
+    # True: a trade's size is used up as it fills resting orders, best price
+    # first then oldest, so one trade can't fill more than its own size.
+    # False: Phase 3 model, where every crossed order could fill up to the
+    # full trade size.
+    consume_trade_qty: bool = True
 
 
 @dataclass
@@ -135,6 +137,7 @@ class EngineResult:
     total_volume: float
     trading_pnl: float
     final_midprice: float = 0.0   # mid used to mark the open position at the end
+    total_cancels: int = 0
 
 
 class Engine:
@@ -159,6 +162,7 @@ class Engine:
         self._current_snapshot: dict = {}
 
         self._last_trade_ts_ns: Optional[int] = None
+        self._cancel_count = 0
         self._use_flat_depth = False
         self._bid_depth: list = []
         self._ask_depth: list = []
@@ -358,6 +362,12 @@ class Engine:
         latency_ns = self.config.latency_ms * 1_000_000
         live_ts = ts + latency_ns
 
+        if clamped.replace and clamped.tag:
+            for old_wo in self.working_orders:
+                if old_wo.order.tag == clamped.tag and old_wo.cancel_ts_ns is None:
+                    old_wo.cancel_ts_ns = live_ts
+                    self._cancel_count += 1
+
         s = self._current_snapshot
         mid = float(s.get("midprice", 0.0))
         spread = float(s.get("spread", 0.0))
@@ -414,34 +424,51 @@ class Engine:
         trade_price = float(trade["price"])
         trade_qty = float(trade["qty"])
 
+        eligible: list[WorkingOrder] = []
         for wo in list(self.working_orders):
             if wo.remaining_qty <= 1e-12:
                 self._remove_working_order(wo)
+                continue
+            if wo.cancel_ts_ns is not None and ts >= wo.cancel_ts_ns:
+                self._remove_working_order(wo)   # cancel has reached the exchange
                 continue
             if ts < wo.live_ts_ns:
                 continue
             if not wo.is_maker or wo.order.order_type != OrderType.LIMIT:
                 continue
-
-            fill_price = None
             if wo.side == OrderSide.BUY and trade_price <= wo.order.price:
-                fill_price = wo.order.price
+                eligible.append(wo)
             elif wo.side == OrderSide.SELL and trade_price >= wo.order.price:
-                fill_price = wo.order.price
+                eligible.append(wo)
 
-            if fill_price is None:
-                continue
+        if not eligible:
+            return
 
-            fill_qty = min(wo.remaining_qty, trade_qty, self.config.fill_size_cap)
+        consume = self.config.consume_trade_qty
+        if consume:
+            # Price priority (best price for the aggressor first), then time.
+            eligible.sort(key=lambda w: (
+                -w.order.price if w.side == OrderSide.BUY else w.order.price,
+                w.submitted_ts_ns,
+            ))
+        remaining_trade = trade_qty
+
+        for wo in eligible:
+            if consume and remaining_trade <= 1e-12:
+                break
+            available = remaining_trade if consume else trade_qty
+            fill_qty = min(wo.remaining_qty, available, self.config.fill_size_cap)
             if fill_qty <= 0:
                 continue
 
             fill = Fill(
-                recv_ts_ns=ts, side=wo.side, price=fill_price,
+                recv_ts_ns=ts, side=wo.side, price=wo.order.price,
                 qty=fill_qty, tag=wo.tag, is_maker=True,
             )
             self._apply_fill(fill, wo)
             wo.remaining_qty -= fill_qty
+            if consume:
+                remaining_trade -= fill_qty
             if wo.remaining_qty <= 1e-12:
                 self._remove_working_order(wo)
 
@@ -535,4 +562,5 @@ class Engine:
             total_volume=total_volume,
             trading_pnl=self.realized_pnl + self._unrealized_pnl(),
             final_midprice=float(self._current_snapshot.get("midprice", 0.0)),
+            total_cancels=self._cancel_count,
         )

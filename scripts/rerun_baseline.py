@@ -6,8 +6,9 @@ Records per-day gross P&L, fees and NET P&L. The net P&L on the test day
 
     python3 scripts/rerun_baseline.py                       # market_maker, all 6 days
     python3 scripts/rerun_baseline.py --strategies market_maker vwap
-    python3 scripts/rerun_baseline.py --param quote_reducing_side_at_limit=False \
-        --out-dir data/backtest_reports/baseline_mm_phase3     # old MM behaviour
+    # exact Phase 3 reproduction (old fill model, quotes never cancelled):
+    python3 scripts/rerun_baseline.py --legacy-fill-model --param replace_quotes=False \
+        --out-dir data/backtest_reports/baseline_phase3
 
 Outputs (per strategy) in data/backtest_reports/baseline_post_fix/:
     per_day_<strategy>.csv      date, fills, gross_usd, fees_usd, net_usd
@@ -77,17 +78,20 @@ def main() -> int:
     p.add_argument("--strategies", nargs="+", default=["market_maker"])
     p.add_argument("--dates", nargs="+", default=ALL_DAYS)
     p.add_argument("--out-dir", type=Path, default=Path("data/backtest_reports/baseline_v2"))
+    p.add_argument("--legacy-fill-model", action="store_true",
+                   help="Phase 3 fill model: a trade can fill every crossed order up to its full size")
     p.add_argument("--param", action="append", default=[], metavar="KEY=VALUE",
                    help="strategy parameter override (repeatable); True/False/numbers parsed")
     args = p.parse_args()
     params = dict(_parse_param(x) for x in args.param)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    config = BacktestConfig()
+    config = BacktestConfig(consume_trade_qty=not args.legacy_fill_model)
     summary: dict = {"dates": args.dates, "test_day": TEST_DAY,
                      "maker_fee_bps": config.maker_fee_bps,
                      "taker_fee_bps": config.taker_fee_bps,
-                     "strategy_params": params, "strategies": {}}
+                     "strategy_params": params,
+                     "consume_trade_qty": config.consume_trade_qty, "strategies": {}}
     lines = []
 
     for name in args.strategies:
