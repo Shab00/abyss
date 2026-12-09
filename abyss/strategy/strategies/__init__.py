@@ -9,3 +9,6 @@ from abyss.strategy.strategies.twap import TWAP  # noqa: F401
 from abyss.strategy.strategies.vwap import VWAP  # noqa: F401
 from abyss.strategy.strategies.spread_capture import SpreadCapture  # noqa: F401
 from abyss.strategy.strategies.iceberg import Iceberg  # noqa: F401
+from abyss.strategy.strategies.ml_market_maker import (  # noqa: F401
+    MLMarketMaker, MLMarketMakerNoRegime, RandomSkipMarketMaker,
+)

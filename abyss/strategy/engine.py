@@ -23,6 +23,7 @@ import numpy as np
 import pandas as pd
 
 from abyss.strategy.base import (
+    Cancel,
     Strategy,
     Order,
     OrderSide,
@@ -322,6 +323,12 @@ class Engine:
             time_since_last_trade_sec=self._time_since_last_trade_sec(ts),
             trade_count_60=float(s.get("trade_count_60", 0.0)),
             trade_imbalance_60=float(s.get("trade_imbalance_60", 0.0)),
+            # Phase 4 predictions (present only when BacktestConfig.predictions_dir is set)
+            midprice_up_proba=float(s.get("midprice_up_proba", float("nan"))),
+            regime=int(s.get("regime", -1)) if s.get("regime") == s.get("regime") else -1,
+            n_regimes=int(s.get("n_regimes", 0)) if s.get("n_regimes") == s.get("n_regimes") else 0,
+            markout_bid_bps=float(s.get("markout_bid_bps", float("nan"))),
+            markout_ask_bps=float(s.get("markout_ask_bps", float("nan"))),
         )
 
     def _time_since_last_trade_sec(self, ts: int) -> float:
@@ -350,7 +357,18 @@ class Engine:
                 self._strategy_error_logged = True
             return
         for order in new_orders:
-            self._place_order(ts, order)
+            if isinstance(order, Cancel):
+                self._cancel_tag(ts, order.tag)
+            else:
+                self._place_order(ts, order)
+
+    def _cancel_tag(self, ts: int, tag: str) -> None:
+        """Cancel working orders with `tag`; effective after latency."""
+        effective = ts + self.config.latency_ms * 1_000_000
+        for wo in self.working_orders:
+            if wo.order.tag == tag and wo.cancel_ts_ns is None:
+                wo.cancel_ts_ns = effective
+                self._cancel_count += 1
 
     def _place_order(self, ts: int, order: Order) -> None:
         clamped = self.limits.clamp_order(order)

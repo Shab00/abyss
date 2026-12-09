@@ -34,6 +34,7 @@ class BacktestConfig:
     max_order_size: float = 0.5
     max_daily_loss: float = 1000.0
     consume_trade_qty: bool = True   # False = Phase 3 fill model
+    predictions_dir: Optional[Path] = None   # Phase 4: join predictions_{date}.parquet
     verbose: bool = True
 
 
@@ -74,6 +75,7 @@ def _hash_config(config: BacktestConfig, strategy_name: str,
         "max_position": config.max_position,
         "initial_cash": config.initial_cash,
         "consume_trade_qty": config.consume_trade_qty,
+        "predictions_dir": str(config.predictions_dir) if config.predictions_dir else None,
     }
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True).encode()
@@ -101,6 +103,29 @@ def _load_data_for_date(
     features = pd.read_parquet(features_path)
     trades = load_trades(trades_path)
     return features, trades
+
+
+PREDICTION_COLUMNS = ("midprice_up_proba", "regime", "n_regimes",
+                      "markout_bid_bps", "markout_ask_bps")
+
+
+def _attach_predictions(features: pd.DataFrame, date: str,
+                        config: BacktestConfig) -> pd.DataFrame:
+    """Join precomputed Phase 4 predictions onto a day's snapshots by recv_ts_ns."""
+    if config.predictions_dir is None:
+        return features
+    path = Path(config.predictions_dir) / f"predictions_{date}.parquet"
+    if not path.exists():
+        raise FileNotFoundError(f"Predictions not found: {path} (run scripts/predict_ml.py)")
+    preds = pd.read_parquet(path)
+    if len(preds) != len(features) or not np.array_equal(
+            preds["recv_ts_ns"].to_numpy(), features["recv_ts_ns"].to_numpy()):
+        raise ValueError(f"{path} does not line up row-for-row with the features for {date}")
+    out = features.copy()
+    for c in PREDICTION_COLUMNS:
+        if c in preds.columns:
+            out[c] = preds[c].to_numpy()
+    return out
 
 
 def _compute_round_trip_pnl(fills: pd.DataFrame, taker_fee_bps: float) -> list[float]:
@@ -163,6 +188,7 @@ class Backtest:
                 print(f"[backtest] {self.strategy_name} on {date}")
 
             features, trades = _load_data_for_date(date, self.config)
+            features = _attach_predictions(features, date, self.config)
             data_hash_parts.append(f"{date}:{len(features)}:{len(trades)}")
 
             engine_config = EngineConfig(

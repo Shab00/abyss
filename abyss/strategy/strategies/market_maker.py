@@ -17,6 +17,7 @@ Design notes:
     bid and one ask at a time (tracked internally).
 """
 from abyss.strategy.base import (
+    Cancel,
     Strategy,
     Order,
     OrderSide,
@@ -96,8 +97,9 @@ class MarketMaker(Strategy):
         inv_norm = max(-1.0, min(1.0, ctx.position / self.max_inventory))
         skew = ctx.midprice * self.inventory_skew_bps / 10_000.0 * inv_norm
 
-        bid_price = ctx.midprice - half_spread - skew
-        ask_price = ctx.midprice + half_spread - skew
+        shift = self._extra_shift(ctx)        # 0 for the plain market maker
+        bid_price = ctx.midprice - half_spread - skew + shift
+        ask_price = ctx.midprice + half_spread - skew + shift
 
         # Sanity: bid < ask always
         if bid_price >= ask_price:
@@ -114,26 +116,46 @@ class MarketMaker(Strategy):
 
         # Bid
         if ctx.position + self.quote_size <= self.max_inventory:
-            orders.append(Order(
-                side=OrderSide.BUY, price=bid_price,
-                qty=self.quote_size, order_type=OrderType.LIMIT,
-                tag="mm_bid", replace=self.replace_quotes,
-            ))
-            self._bid_working = True
-            self._bid_price = bid_price
+            if not self._side_allowed(ctx, OrderSide.BUY, bid_price):
+                if self._bid_working:
+                    orders.append(Cancel("mm_bid"))
+                    self._bid_working = False
+            else:
+                orders.append(Order(
+                    side=OrderSide.BUY, price=bid_price,
+                    qty=self.quote_size, order_type=OrderType.LIMIT,
+                    tag="mm_bid", replace=self.replace_quotes,
+                ))
+                self._bid_working = True
+                self._bid_price = bid_price
 
         # Ask
         if ctx.position - self.quote_size >= -self.max_inventory:
-            orders.append(Order(
-                side=OrderSide.SELL, price=ask_price,
-                qty=self.quote_size, order_type=OrderType.LIMIT,
-                tag="mm_ask", replace=self.replace_quotes,
-            ))
-            self._ask_working = True
-            self._ask_price = ask_price
+            if not self._side_allowed(ctx, OrderSide.SELL, ask_price):
+                if self._ask_working:
+                    orders.append(Cancel("mm_ask"))
+                    self._ask_working = False
+            else:
+                orders.append(Order(
+                    side=OrderSide.SELL, price=ask_price,
+                    qty=self.quote_size, order_type=OrderType.LIMIT,
+                    tag="mm_ask", replace=self.replace_quotes,
+                ))
+                self._ask_working = True
+                self._ask_price = ask_price
 
         self._last_quote_mid = ctx.midprice
         return orders
+
+    # --- Hooks for subclasses (ML strategy, controls) ---
+
+    def _side_allowed(self, ctx: StrategyContext, side: OrderSide, price: float) -> bool:
+        """Whether to quote this side at this requote. Plain MM: always."""
+        return True
+
+    def _extra_shift(self, ctx: StrategyContext) -> float:
+        """Price shift added to both quotes. Plain MM: none."""
+        return 0.0
 
     # --- Note on working-order state ---
     #

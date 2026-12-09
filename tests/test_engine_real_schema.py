@@ -196,7 +196,8 @@ def test_vwap_sees_volume_on_real_schema():
 
 
 @pytest.mark.parametrize("name", ["market_maker", "mean_reversion", "momentum",
-                                  "twap", "vwap", "spread_capture", "iceberg"])
+                                  "twap", "vwap", "spread_capture", "iceberg",
+                                  "ml_market_maker", "ml_market_maker_no_regime", "mm_random_skip"])
 def test_every_strategy_runs_on_real_schema(name):
     from abyss.strategy import get_strategy
     res = Engine(get_strategy(name)).run(real_schema_df(300), trades_df((50, 120, 250)))

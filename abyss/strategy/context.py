@@ -45,6 +45,13 @@ class StrategyContext:
     trade_count_60: float = 0.0        # trades in last 60 snapshots (current incl.)
     trade_imbalance_60: float = 0.0    # buy minus sell volume, last 60 snapshots
 
+    # Phase 4 ML predictions (precomputed per snapshot; see scripts/predict_ml.py)
+    midprice_up_proba: float = float("nan")   # P(mid up over 5 s | mid moves)
+    regime: int = -1                          # 0 = LOW ... n_regimes-1 = most volatile; -1 unknown
+    n_regimes: int = 0
+    markout_bid_bps: float = float("nan")     # expected 5 s markout if our bid fills now
+    markout_ask_bps: float = float("nan")     # expected 5 s markout if our ask fills now
+
     # --- Book helpers ---
     def best_bid(self) -> Optional[float]:
         return self.bid_depth[0][0] if self.bid_depth else None

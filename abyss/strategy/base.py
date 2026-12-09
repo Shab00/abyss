@@ -50,6 +50,16 @@ class Order:
             raise ValueError("MARKET order must not set price")
 
 
+@dataclass(frozen=True)
+class Cancel:
+    """Cancel this strategy's working orders with `tag` (no new order).
+
+    Returned from generate_orders alongside Orders. Like Order(replace=True),
+    the cancel reaches the exchange after the engine's latency.
+    """
+    tag: str
+
+
 @dataclass
 class Fill:
     """A completed or partial fill of an Order."""
