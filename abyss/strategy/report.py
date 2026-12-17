@@ -346,23 +346,47 @@ def generate_tear_sheet(
     output_path.write_text(html)
 
 
+KIND_COLORS = {"rules": "#7f7f7f", "ml": "#9467bd", "control": "#ff7f0e"}
+KIND_NAMES = {"rules": "Rules", "ml": "ML", "control": "Control"}
+
+
 def generate_comparison_report(
     results: list[BacktestResult],
     output_path: Path,
+    labels: Optional[list[str]] = None,
+    kinds: Optional[list[str]] = None,
+    title: str = "ABYSS Strategy Comparison",
 ) -> None:
-    """Generate a comparison HTML report across multiple strategies."""
-    generated = datetime.now(timezone.utc).isoformat()
+    """Generate a comparison HTML report across multiple strategies.
 
-    sorted_results = sorted(
-        results, key=lambda r: r.metrics.total_return_usd, reverse=True
-    )
+    labels: display name per result (default: strategy_name). Needed when the
+        same strategy appears more than once, e.g. control seeds.
+    kinds: "rules" / "ml" / "control" per result. When given, the table gets a
+        Type column, bars are coloured by kind, and the summary compares the
+        ML strategy with the best rules strategy and the control.
+    """
+    generated = datetime.now(timezone.utc).isoformat()
+    labels = labels or [r.strategy_name for r in results]
+    show_kind = kinds is not None
+    kinds = kinds or ["rules"] * len(results)
+    if not (len(labels) == len(kinds) == len(results)):
+        raise ValueError("labels and kinds must match results one-to-one")
+
+    order = sorted(range(len(results)),
+                   key=lambda i: results[i].metrics.total_return_usd, reverse=True)
+    sorted_results = [results[i] for i in order]
+    sorted_labels = [labels[i] for i in order]
+    sorted_kinds = [kinds[i] for i in order]
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 4))
-    names = [r.strategy_name for r in sorted_results]
+    names = sorted_labels
     pnls = [r.metrics.total_return_usd for r in sorted_results]
     gross = [r.gross_pnl_usd for r in sorted_results]
 
-    colors = ["#2ca02c" if p > 0 else "#d62728" for p in pnls]
+    if show_kind:
+        colors = [KIND_COLORS.get(k, "#1f77b4") for k in sorted_kinds]
+    else:
+        colors = ["#2ca02c" if p > 0 else "#d62728" for p in pnls]
     ax1.bar(names, pnls, color=colors)
     ax1.axhline(0, color="black", linewidth=0.4)
     ax1.set_ylabel("Net P&L (USD)")
@@ -370,7 +394,12 @@ def generate_comparison_report(
     ax1.grid(alpha=0.3, axis="y")
     plt.setp(ax1.xaxis.get_majorticklabels(), rotation=30, ha="right")
 
-    ax2.bar(names, gross, color="#1f77b4")
+    ax2.bar(names, gross, color=colors if show_kind else "#1f77b4")
+    if show_kind:
+        from matplotlib.patches import Patch
+        present = [k for k in KIND_COLORS if k in sorted_kinds]
+        ax1.legend(handles=[Patch(color=KIND_COLORS[k], label=KIND_NAMES[k]) for k in present],
+                   fontsize=8, loc="lower left")
     ax2.axhline(0, color="black", linewidth=0.4)
     ax2.set_ylabel("Gross P&L (USD)")
     ax2.set_title("Gross P&L by Strategy (before fees)")
@@ -381,13 +410,16 @@ def generate_comparison_report(
     img_chart = _fig_to_base64(fig)
 
     rows_html = ""
-    for r in sorted_results:
+    for r, label, kind in zip(sorted_results, sorted_labels, sorted_kinds):
         m = r.metrics
         pnl_class = "positive" if m.total_return_usd > 0 else "negative"
         gross_class = "positive" if r.gross_pnl_usd > 0 else "negative"
+        kind_cell = (f'<td><span style="color:{KIND_COLORS.get(kind, "#222")};'
+                     f'font-weight:600">{KIND_NAMES.get(kind, kind)}</span></td>'
+                     if show_kind else "")
         rows_html += f"""
 <tr>
-  <td>{r.strategy_name}</td>
+  <td>{label}</td>{kind_cell}
   <td class="num">{r.fill_count:,}</td>
   <td class="num {gross_class}">${r.gross_pnl_usd:+.2f}</td>
   <td class="num {pnl_class}">${m.total_return_usd:+.2f}</td>
@@ -401,7 +433,37 @@ def generate_comparison_report(
     profitable_count = len(profitable)
     best_net = sorted_results[0] if sorted_results else None
 
-    if profitable_count == 0:
+    if show_kind and "ml" in sorted_kinds:
+        def _net(k):
+            return [r.metrics.total_return_usd for r, kk in zip(sorted_results, sorted_kinds) if kk == k]
+        ml_net = max(_net("ml"))
+        ml_label = sorted_labels[[r.metrics.total_return_usd for r in sorted_results].index(ml_net)]
+        rules = _net("rules")
+        ctrl = _net("control")
+        best_rule_i = max((i for i, k in enumerate(sorted_kinds) if k == "rules"),
+                          key=lambda i: sorted_results[i].metrics.total_return_usd, default=None)
+        parts = [f"<strong>{ml_label}</strong> net ${ml_net:+.2f}."]
+        if best_rule_i is not None:
+            br = sorted_results[best_rule_i].metrics.total_return_usd
+            parts.append(f"Best rules strategy: {sorted_labels[best_rule_i]} (${br:+.2f}) — "
+                         f"ML {'beats' if ml_net > br else 'does not beat'} it.")
+        if ctrl:
+            cm = float(np.mean(ctrl))
+            base = [r.metrics.total_return_usd for r, lab in zip(sorted_results, sorted_labels)
+                    if lab == "market_maker"]
+            beat_base = bool(base) and ml_net > base[0]
+            if ml_net > cm:
+                verdict = "so the ML adds information beyond trading less."
+            elif beat_base:
+                verdict = ("so its improvement over the baseline comes from trading less, "
+                           "not from picking better moments.")
+            else:
+                verdict = "and at the same fill count random skipping did better."
+            parts.append(f"Random-skip control at the same fill count: mean ${cm:+.2f} "
+                         f"(range ${min(ctrl):+.2f}..${max(ctrl):+.2f}) — ML "
+                         f"{'beats' if ml_net > cm else 'does not beat'} it, {verdict}")
+        summary_text = " ".join(parts)
+    elif profitable_count == 0:
         summary_text = (
             "<strong>No strategy was profitable after fees.</strong> "
             "This is the honest result: naive rules-based strategies "
@@ -419,7 +481,7 @@ def generate_comparison_report(
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>ABYSS Strategy Comparison</title>
+<title>{title}</title>
 <style>
   body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
          max-width: 1200px; margin: 2em auto; padding: 0 1em; color: #222; }}
@@ -442,7 +504,7 @@ def generate_comparison_report(
 </head>
 <body>
 
-<h1>ABYSS Strategy Comparison</h1>
+<h1>{title}</h1>
 <p>Generated: {generated}</p>
 <p>Strategies compared: {len(sorted_results)}</p>
 
@@ -456,7 +518,7 @@ def generate_comparison_report(
 <h2>Metrics Table</h2>
 <table>
   <tr>
-    <th>Strategy</th>
+    <th>Strategy</th>{'<th>Type</th>' if show_kind else ''}
     <th class="num">Fills</th>
     <th class="num">Gross P&amp;L</th>
     <th class="num">Net P&amp;L</th>

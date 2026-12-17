@@ -29,8 +29,12 @@ python3 scripts/predict_ml.py
 echo; echo "== Session 5: ML strategy vs baseline vs control (~30 min)"
 python3 scripts/backtest_ml.py
 
+echo; echo "== Session 7: rules vs ML vs control report + feature importance (~12 min)"
+python3 scripts/ml_comparison_report.py
+
 echo; echo "== Summary"
 for f in data/ml/models/midprice/report.txt data/ml/models/regime/report.txt \
          data/ml/models/adverse/report.txt data/ml/reports/session5/report.txt; do
   echo "--- $f"; tail -8 "$f"
 done
+echo "--- open data/ml/reports/ml_comparison/ml_report.html"
